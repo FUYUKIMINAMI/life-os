@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0f12">
+<title>LIFE OS</title>
+<style>
+:root{--bg:#0d0f12;--sf:#161a20;--bd:#262c35;--tx:#e8ebf0;--mu:#8b94a3;--pos:#2ecc71;--neg:#ff5c5c;--warn:#f5b041;--r:12px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,Roboto,sans-serif;padding-bottom:80px}
+header{padding:16px;border-bottom:1px solid var(--bd);letter-spacing:.15em;font-weight:700}
+main{max-width:720px;margin:0 auto;padding:16px}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--r);padding:16px;margin-bottom:16px}
+h2{margin:0 0 12px;font-size:1.1rem}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.stat small{color:var(--mu);display:block}.stat b{font-size:1.3rem}
+.pos{color:var(--pos)}.neg{color:var(--neg)}.warn{color:var(--warn)}.mu{color:var(--mu)}
+input,select,textarea,button{font:inherit;width:100%;padding:12px;margin:4px 0;border-radius:8px;border:1px solid var(--bd);background:#0d0f12;color:var(--tx)}
+button{background:var(--pos);color:#04210f;font-weight:700;border:0;cursor:pointer}
+button.sec{background:var(--bd);color:var(--tx)}button.del{width:auto;padding:4px 10px;background:var(--bd);color:var(--neg)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bd)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--sf);border-top:1px solid var(--bd);padding-bottom:env(safe-area-inset-bottom,0)}
+nav a{flex:1;text-align:center;padding:14px 4px;color:var(--mu);text-decoration:none;font-size:.85rem}
+nav a.on{color:var(--pos);font-weight:700}
+.bar{height:8px;background:var(--bd);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;background:var(--pos)}
+@media print{nav,header,button,form{display:none!important}body{background:#fff;color:#000}.card{border:1px solid #000;background:#fff}}
+</style>
+</head>
+<body>
+<header>LIFE OS</header>
+<main id="view"></main>
+<nav id="nav"></nav>
+
+<script>
+'use strict';
+/* ---------- Helpers ---------- */
+var STORES = ['transactions','budgets','workActivities','habits','habitLogs'];
+var GROUPS = {
+  NEEDS:['Food','Transportation','Bills','Hygiene','Other necessities'],
+  WANTS:['Shopping','Personal purchases','Non-essential'],
+  SAVINGS:['Emergency fund','Personal savings','Future investments'],
+  MOTORCYCLE:['Gasoline','Maintenance','Repairs','Accessories','Registration'],
+  LEISURE:['Dates','Entertainment','Hobbies','Recreation']
+};
+var WORK_CATS = ['Receiving','Replenishment','FSR','Expiry','Planogram/POGC','Inventory control','Transfers (IST/RTV/RTW)'];
+var STATUSES = ['Not Started','In Progress','Completed','Needs Improvement'];
+var db;
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function toC(v){var n=parseFloat(v);return isFinite(n)&&n>0?Math.round(n*100):0}   // pesos -> integer centavos
+function peso(c){return '\u20B1'+(c/100).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function today(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
+function monthOf(d){return d.slice(0,7)}
+function toast(m){alert(m)}
+
+/* ---------- Database (only place that touches IndexedDB) ---------- */
+function openDB(){
+  return new Promise(function(res,rej){
+    if(!('indexedDB' in window)){rej(new Error('IndexedDB not supported'));return}
+    var rq=indexedDB.open('lifeos-db',1);
+    rq.onupgradeneeded=function(e){
+      var d=rq.result;
+      STORES.forEach(function(s){if(!d.objectStoreNames.contains(s))d.createObjectStore(s,{keyPath:'id',autoIncrement:true})});
+    };
+    rq.onsuccess=function(){res(rq.result)};
+    rq.onerror=function(){rej(rq.error)};
+  });
+}
+function tx(store,mode,fn){
+  return new Promise(function(res,rej){
+    var t=db.transaction(store,mode),s=t.objectStore(store),out=fn(s);
+    t.oncomplete=function(){res(out&&out.result)};
+    t.onerror=function(){rej(t.error)};t.onabort=function(){rej(t.error)};
+  });
+}
+function all(s){return tx(s,'readonly',function(o){return o.getAll()})}
+function put(s,obj){obj.updatedAt=Date.now();if(!obj.createdAt)obj.createdAt=obj.updatedAt;return tx(s,'readwrite',function(o){return o.put(obj)})}
+function del(s,id){return tx(s,'readwrite',function(o){return o.delete(id)})}
+
+/* ---------- Router ---------- */
+var ROUTES={dashboard:['Home',vDash],finance:['Finance',vFin],work:['Work',vWork],growth:['Habits',vHabits],settings:['Backup',vSet]};
+function route(){
+  var k=(location.hash.replace('#/','')||'dashboard');if(!ROUTES[k])k='dashboard';
+  document.getElementById('nav').innerHTML=Object.keys(ROUTES).map(function(r){
+    return '<a href="#/'+r+'" class="'+(r===k?'on':'')+'">'+ROUTES[r][0]+'</a>'}).join('');
+  ROUTES[k][1]().catch(function(e){document.getElementById('view').innerHTML='<div class="card neg">Something went wrong. Reload the page.</div>';console.error(e.name)});
+}
+function setView(h){document.getElementById('view').innerHTML=h}
+function opts(a,sel){return a.map(function(x){return '<option'+(x===sel?' selected':'')+'>'+esc(x)+'</option>'}).join('')}
+
+/* ---------- Finance math (transfers are excluded from income/expense) ---------- */
+function fin(trs,month){
+  var inc=0,exp=0,m=0,mi=0,byGroup={};
+  trs.forEach(function(t){
+    if(t.type==='income'){inc+=t.amount;if(monthOf(t.date)===month)mi+=t.amount}
+    else if(t.type==='expense'){exp+=t.amount;
+      if(monthOf(t.date)===month){m+=t.amount;byGroup[t.group]=(byGroup[t.group]||0)+t.amount}}
+  });
+  return {inc:inc,exp:exp,bal:inc-exp,monthExp:m,monthInc:mi,byGroup:byGroup};
+}
+function budgetWarn(f,budgets){
+  var w=[];
+  budgets.forEach(function(b){
+    var spent=f.byGroup[b.group]||0,p=b.limit?spent/b.limit:0;
+    if(p>=1)w.push('<div class="neg">'+esc(b.group)+': over budget ('+peso(spent)+' of '+peso(b.limit)+')</div>');
+    else if(p>=0.8)w.push('<div class="warn">'+esc(b.group)+': at '+Math.round(p*100)+'% of budget</div>');
+  });
+  return w.join('');
+}
+
+/* ---------- Dashboard ---------- */
+async function vDash(){
+  var trs=await all('transactions'),bud=await all('budgets'),wk=await all('workActivities'),hb=await all('habits'),lg=await all('habitLogs');
+  var f=fin(trs,monthOf(today())),totalBud=bud.reduce(function(a,b){return a+b.limit},0);
+  var done=wk.filter(function(w){return w.status==='Completed'}).length,pend=wk.length-done;
+  var td=today(),doneToday=lg.filter(function(l){return l.date===td&&l.done}).length;
+  var rate=hb.length?Math.round(doneToday/hb.length*100)+'%':'No habits yet';
+  var w=budgetWarn(f,bud);
+  setView('<div class="card"><h2>Finance</h2><div class="grid">'+
+    '<div class="stat"><small>Balance</small><b class="'+(f.bal<0?'neg':'pos')+'">'+peso(f.bal)+'</b></div>'+
+    '<div class="stat"><small>Total income</small><b>'+peso(f.inc)+'</b></div>'+
+    '<div class="stat"><small>Total expenses</small><b class="neg">'+peso(f.exp)+'</b></div>'+
+    '<div class="stat"><small>Month budget left</small><b>'+(totalBud?peso(totalBud-f.monthExp):'Set budgets')+'</b></div></div>'+(w?'<hr>'+w:'')+'</div>'+
+    '<div class="card"><h2>Work</h2><div class="grid"><div class="stat"><small>Completed</small><b class="pos">'+done+'</b></div><div class="stat"><small>Pending</small><b>'+pend+'</b></div></div></div>'+
+    '<div class="card"><h2>Habits today</h2><b>'+rate+'</b></div>'+
+    (trs.length+wk.length+hb.length===0?'<div class="card mu">No records yet. Add data in Finance, Work, or Habits and this page fills in automatically.</div>':''));
+}
+
+/* ---------- Finance ---------- */
+var finSearch='',finMonth=monthOf(today());
+async function vFin(){
+  var trs=await all('transactions'),bud=await all('budgets'),f=fin(trs,finMonth);
+  var list=trs.filter(function(t){return monthOf(t.date)===finMonth&&(!finSearch||(t.description+t.category).toLowerCase().indexOf(finSearch.toLowerCase())>-1)})
+    .sort(function(a,b){return b.date.localeCompare(a.date)||b.id-a.id});
+  var gs=Object.keys(GROUPS);
+  var bars=bud.map(function(b){var s=f.byGroup[b.group]||0,p=Math.min(100,b.limit?s/b.limit*100:0);
+    return '<div style="margin:8px 0"><div class="row" style="border:0;padding:0"><span>'+esc(b.group)+'</span><span class="mu">'+peso(s)+' / '+peso(b.limit)+'</span></div><div class="bar"><i style="width:'+p+'%;background:'+(p>=100?'var(--neg)':p>=80?'var(--warn)':'var(--pos)')+'"></i></div></div>'}).join('');
+  setView('<div class="card"><h2>Add transaction</h2><form id="tf">'+
+    '<select id="tt"><option value="expense">Expense</option><option value="income">Income</option><option value="transfer">Transfer (own accounts, not counted)</option></select>'+
+    '<input id="ta" type="number" step="0.01" min="0" placeholder="Amount (PHP)" required>'+
+    '<input id="td" type="date" value="'+today()+'" required>'+
+    '<select id="tg">'+opts(gs)+'</select><select id="tc"></select>'+
+    '<input id="tn" placeholder="Description / source" maxlength="100"><button>Save</button></form></div>'+
+    '<div class="card"><h2>'+finMonth+' summary</h2><div class="grid"><div class="stat"><small>Income</small><b class="pos">'+peso(f.monthInc)+'</b></div><div class="stat"><small>Expenses</small><b class="neg">'+peso(f.monthExp)+'</b></div></div></div>'+
+    '<div class="card"><h2>Budgets (monthly, per group)</h2>'+(bars||'<p class="mu">No budgets yet.</p>')+
+    '<form id="bf"><select id="bg">'+opts(gs)+'</select><input id="bl" type="number" step="0.01" min="0" placeholder="Monthly limit (PHP)" required><button class="sec">Set budget</button></form></div>'+
+    '<div class="card"><h2>Transactions</h2><input id="mo" type="month" value="'+finMonth+'"><input id="sq" placeholder="Search..." value="'+esc(finSearch)+'">'+
+    (list.length?list.map(function(t){return '<div class="row"><div><div>'+esc(t.description||t.category)+'</div><small class="mu">'+esc(t.date)+' \u00B7 '+esc(t.type==='transfer'?'transfer':t.group+' / '+t.category)+'</small></div><div><b class="'+(t.type==='income'?'pos':t.type==='expense'?'neg':'mu')+'">'+peso(t.amount)+'</b> <button class="del" data-d="'+t.id+'">X</button></div></div>'}).join(''):'<p class="mu">No transactions for this month.</p>')+
+    '<button class="sec" onclick="window.print()" style="margin-top:12px">Print / Save as PDF</button></div>');
+  var tg=document.getElementById('tg'),tc=document.getElementById('tc');
+  function fillCats(){tc.innerHTML=opts(GROUPS[tg.value])}fillCats();tg.onchange=fillCats;
+  document.getElementById('tf').onsubmit=async function(e){e.preventDefault();
+    var a=toC(document.getElementById('ta').value);if(!a){toast('Enter an amount greater than 0');return}
+    var type=document.getElementById('tt').value;
+    await put('transactions',{type:type,amount:a,date:document.getElementById('td').value,group:type==='expense'?tg.value:'',category:type==='expense'?tc.value:'',description:document.getElementById('tn').value.trim()});
+    vFin()};
+  document.getElementById('bf').onsubmit=async function(e){e.preventDefault();
+    var l=toC(document.getElementById('bl').value),g=document.getElementById('bg').value;if(!l){toast('Enter a limit');return}
+    var ex=bud.filter(function(b){return b.group===g})[0]||{group:g};ex.limit=l;await put('budgets',ex);vFin()};
+  document.getElementById('mo').onchange=function(e){finMonth=e.target.value||finMonth;vFin()};
+  document.getElementById('sq').oninput=function(e){finSearch=e.target.value;clearTimeout(window._st);window._st=setTimeout(function(){vFin().then(function(){var s=document.getElementById('sq');s.focus();s.setSelectionRange(s.value.length,s.value.length)})},400)};
+  document.querySelectorAll('[data-d]').forEach(function(b){b.onclick=async function(){if(confirm('Delete this transaction?')){await del('transactions',Number(b.dataset.d));vFin()}}});
+}
+
+/* ---------- Work ---------- */
+async function vWork(){
+  var wk=(await all('workActivities')).sort(function(a,b){return b.date.localeCompare(a.date)||b.id-a.id});
+  var counts={};wk.forEach(function(w){if(w.status==='Completed')counts[w.category]=(counts[w.category]||0)+1});
+  var top=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a]}).slice(0,3).map(function(k){return esc(k)+' ('+counts[k]+')'}).join(', ');
+  setView('<div class="card"><h2>Log work activity</h2><p class="mu" style="margin-top:0">Personal tracker only, not an official Watsons system.</p><form id="wf">'+
+    '<input id="wd" type="date" value="'+today()+'" required><input id="wn" placeholder="Task name" required maxlength="100">'+
+    '<select id="wc">'+opts(WORK_CATS)+'</select><select id="ws">'+opts(STATUSES,'Completed')+'</select>'+
+    '<input id="wq" type="number" min="0" placeholder="Quantity / sections">'+
+    '<textarea id="wt" placeholder="Notes / problems" rows="2"></textarea><button>Save</button></form></div>'+
+    '<div class="card"><h2>Most completed</h2>'+(top||'<span class="mu">No completed tasks yet.</span>')+'</div>'+
+    '<div class="card"><h2>Activities</h2>'+(wk.length?wk.map(function(w){return '<div class="row"><div><div>'+esc(w.taskName)+'</div><small class="mu">'+esc(w.date)+' \u00B7 '+esc(w.category)+' \u00B7 '+esc(w.status)+(w.quantity?' \u00B7 qty '+esc(w.quantity):'')+'</small></div><button class="del" data-d="'+w.id+'">X</button></div>'}).join(''):'<p class="mu">Nothing logged yet.</p>')+'</div>');
+  document.getElementById('wf').onsubmit=async function(e){e.preventDefault();
+    await put('workActivities',{date:document.getElementById('wd').value,taskName:document.getElementById('wn').value.trim(),category:document.getElementById('wc').value,status:document.getElementById('ws').value,quantity:document.getElementById('wq').value,notes:document.getElementById('wt').value.trim()});vWork()};
+  document.querySelectorAll('[data-d]').forEach(function(b){b.onclick=async function(){if(confirm('Delete this activity?')){await del('workActivities',Number(b.dataset.d));vWork()}}});
+}
+
+/* ---------- Habits ---------- */
+function streak(habitId,logs){
+  var set={};logs.forEach(function(l){if(l.habitId===habitId&&l.done)set[l.date]=1});
+  var d=new Date(),n=0;
+  if(!set[today()])d.setDate(d.getDate()-1);   // today not done yet doesn't break the streak
+  for(;;){var k=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    if(set[k]){n++;d.setDate(d.getDate()-1)}else break}
+  return n;
+}
+async function vHabits(){
+  var hb=await all('habits'),lg=await all('habitLogs'),td=today();
+  setView('<div class="card"><h2>Today\'s habits</h2>'+(hb.length?hb.map(function(h){
+    var l=lg.filter(function(x){return x.habitId===h.id&&x.date===td})[0],on=l&&l.done;
+    return '<div class="row"><label style="display:flex;gap:10px;align-items:center;flex:1"><input type="checkbox" style="width:auto" data-h="'+h.id+'" '+(on?'checked':'')+'><span>'+esc(h.name)+'</span></label><small class="mu">'+streak(h.id,lg)+' day streak</small><button class="del" data-x="'+h.id+'">X</button></div>'}).join(''):'<p class="mu">Add a habit (gym, reading, coding, running...).</p>')+
+    '</div><div class="card"><h2>New habit</h2><form id="hf"><input id="hn" placeholder="Habit name" required maxlength="50"><button>Add</button></form></div>');
+  document.getElementById('hf').onsubmit=async function(e){e.preventDefault();await put('habits',{name:document.getElementById('hn').value.trim()});vHabits()};
+  document.querySelectorAll('[data-h]').forEach(function(c){c.onchange=async function(){
+    var id=Number(c.dataset.h),l=lg.filter(function(x){return x.habitId===id&&x.date===td})[0]||{habitId:id,date:td};
+    l.done=c.checked;await put('habitLogs',l);vHabits()}});
+  document.querySelectorAll('[data-x]').forEach(function(b){b.onclick=async function(){
+    if(confirm('Delete this habit and its history?')){var id=Number(b.dataset.x);
+      for(var i=0;i<lg.length;i++)if(lg[i].habitId===id)await del('habitLogs',lg[i].id);
+      await del('habits',id);vHabits()}}});
+}
+
+/* ---------- Backup / Restore ---------- */
+async function vSet(){
+  setView('<div class="card"><h2>Backup</h2><p class="mu">Your data lives only in this browser. Clearing browser data or losing the phone erases it. Export regularly and keep the file somewhere safe.</p><button id="ex">Export backup (JSON)</button></div>'+
+    '<div class="card"><h2>Restore</h2><p class="mu">Restoring REPLACES all current data with the backup file.</p><input id="im" type="file" accept="application/json,.json"></div>');
+  document.getElementById('ex').onclick=async function(){
+    var out={app:'LIFE OS',version:1,exportedAt:new Date().toISOString(),data:{}};
+    for(var i=0;i<STORES.length;i++)out.data[STORES[i]]=await all(STORES[i]);
+    var url=URL.createObjectURL(new Blob([JSON.stringify(out)],{type:'application/json'})),a=document.createElement('a');
+    a.href=url;a.download='lifeos-backup-'+today()+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},2000)};
+  document.getElementById('im').onchange=function(e){
+    var file=e.target.files[0];if(!file)return;var r=new FileReader();
+    r.onload=async function(){
+      try{var j=JSON.parse(r.result);if(j.app!=='LIFE OS'||!j.data)throw 0;
+        var n=0;STORES.forEach(function(s){n+=(j.data[s]||[]).length});
+        if(!confirm('Replace ALL current data with this backup ('+n+' records)? This cannot be undone.'))return;
+        for(var i=0;i<STORES.length;i++){var s=STORES[i];
+          await tx(s,'readwrite',function(o){return o.clear()});
+          var rows=j.data[s]||[];for(var k=0;k<rows.length;k++)await tx(s,'readwrite',function(o){return o.put(rows[k])})}
+        toast('Restore complete.');location.hash='#/dashboard';route();
+      }catch(err){toast('That file is not a valid LIFE OS backup.')}};
+    r.readAsText(file)};
+}
+
+/* ---------- Start ---------- */
+openDB().then(function(d){db=d;window.addEventListener('hashchange',route);route()})
+  .catch(function(){setView('<div class="card neg">Storage is unavailable in this browser (private mode?). LIFE OS cannot save data here.</div>')});
+</script>
+</body>
+</html>
